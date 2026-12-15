@@ -1,0 +1,27 @@
+# Публикатор: каждые 5 минут берёт очередь из приватного репозитория и выкладывает всё, чему пришло время.
+# Репозиторий публичный (бесплатные минуты без лимита), данных тут нет: токены в Secrets, очередь в приватном репозитории.
+name: autopost
+on:
+  schedule: [{cron: '*/5 * * * *'}]
+  workflow_dispatch:
+concurrency: autopost
+permissions: {contents: write}
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 server.py publish-cloud  # красный запуск (ошибка или пропуск) = письмо от GitHub
+        env:
+          AUTOPOST_HOME: /tmp/autopost
+          AUTOPOST_REPO: ${{ secrets.AUTOPOST_REPO }}
+          AUTOPOST_PAT: ${{ secrets.AUTOPOST_PAT }}
+          AUTOPOST_TOKENS: ${{ secrets.AUTOPOST_TOKENS }}
+          CLOUDINARY_URL: ${{ secrets.CLOUDINARY_URL }}
+      - name: keepalive  # GitHub отключает расписание в репозитории без коммитов 60 дней
+        run: |
+          if [ $(( $(date +%s) - $(git log -1 --format=%ct) )) -gt 2592000 ]; then
+            git config user.name autopost && git config user.email autopost@users.noreply.github.com
+            git commit --allow-empty -m keepalive && git push
+          fi
