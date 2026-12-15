@@ -1,0 +1,571 @@
+"""MCP-сервер автопостинга в Instagram: официальный Instagram API с Instagram Login. stdlib + Pillow.
+
+python server.py            MCP по stdio (для Claude)
+python server.py publish    выложить всё, чему пришло время (Планировщик Windows)
+python server.py publish-cloud  то же из очереди в GitHub (запускает GitHub Actions)
+"""
+import base64, contextlib, csv, glob, hashlib, io, json, os, shutil, subprocess, sys, time, urllib.error, urllib.parse, urllib.request, uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+GRAPH = 'https://graph.instagram.com/v23.0/'  # токен входа через Instagram
+FB = 'https://graph.facebook.com/v23.0/'  # токен Facebook/Единого входа/системного пользователя (начинается с EAA)
+HOME = Path(os.environ.get('AUTOPOST_HOME') or Path.home() / '.culinary-autopost')  # вне OneDrive: тут токен
+LATE = timedelta(hours=6)  # просроченное сильнее не выкладываем пачкой, а помечаем missed
+VIDEO = ('.mp4', '.mov')
+
+
+def http(url, data=None, headers=None, method=None):
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, data, headers or {}, method=method), timeout=300) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f'Meta {e.code}: {e.read().decode(errors="replace")[:500]}') from None
+
+
+def api(path, token, post=False, base=GRAPH, **params):
+    body = urllib.parse.urlencode({**params, 'access_token': token})
+    return http(base + path, body.encode()) if post else http(f'{base}{path}?{body}')
+
+
+def token_files():
+    """По файлу на аккаунт: tokens/любое_имя.txt с токеном из кабинета Meta."""
+    return sorted((HOME / 'tokens').glob('*.txt'))
+
+
+def accounts():
+    """({username: {ig, token}}, [ошибки по файлам]). Один битый токен не останавливает остальные."""
+    good, bad = {}, []
+    for f in token_files():
+        token = f.read_text(encoding='utf-8-sig').strip()
+        try:
+            if token.startswith('EAA'):  # один такой токен открывает все Instagram, привязанные к его страницам
+                pages = api('me/accounts', token, base=FB, fields='instagram_business_account{id,username}')['data']
+                found = [p['instagram_business_account'] for p in pages if 'instagram_business_account' in p]
+                for a in api('me/assigned_instagram_accounts', token, base=FB)['data']:  # токен «Единого входа»: Instagram напрямую
+                    found.append(api(a['id'], token, base=FB, fields='id,username'))
+                if not found:
+                    raise RuntimeError('к токену не привязан ни один Instagram')
+                for a in found:
+                    good[a['username']] = {'ig': a['id'], 'token': token, 'base': FB}  # 1 токен = 1+ аккаунтов
+            else:
+                me = api('me', token, fields='user_id,username')
+                good[me['username']] = {'ig': me['user_id'], 'token': token, 'base': GRAPH}
+        except RuntimeError as e:
+            bad.append(f'{f.name}: {e}')
+    if not good and not bad:
+        raise RuntimeError(f"Нет токенов: положите их в {HOME / 'tokens'} (см. README.md)")
+    return good, bad
+
+
+def refresh_tokens():
+    """Токен живёт 60 дней: продлеваем раз в неделю, при неудаче повторим в следующий запуск."""
+    for f in token_files():
+        if time.time() - f.stat().st_mtime > 7 * 86400 and not f.read_text(encoding='utf-8-sig').startswith('EAA'):
+            with contextlib.suppress(RuntimeError, OSError, KeyError):
+                q = urllib.parse.urlencode({'grant_type': 'ig_refresh_token',
+                                            'access_token': f.read_text(encoding='utf-8-sig').strip()})
+                new = http('https://graph.instagram.com/refresh_access_token?' + q)['access_token']
+                f.write_text(new, encoding='utf-8')
+
+
+@contextlib.contextmanager
+def queue():
+    """Очередь под замком: планировщик и Claude не должны писать одновременно."""
+    HOME.mkdir(parents=True, exist_ok=True)
+    lock = HOME / 'lock'
+    for _ in range(600):
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL))
+            break
+        except FileExistsError:
+            with contextlib.suppress(FileNotFoundError):
+                if time.time() - lock.stat().st_mtime > 3600:  # остался после падения
+                    lock.unlink()
+            time.sleep(1)
+    else:
+        raise RuntimeError('Очередь занята, повторите позже')
+    try:
+        f = HOME / 'queue.json'
+        q = json.loads(f.read_text(encoding='utf-8')) if f.exists() else []
+
+        def save():
+            tmp = HOME / 'queue.tmp'
+            tmp.write_text(json.dumps(q, ensure_ascii=False, indent=1), encoding='utf-8')
+            tmp.replace(f)
+
+        yield q, save
+        save()
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def new_post(q, account, when, caption, files, kind='feed'):
+    at = datetime.fromisoformat(when)
+    if not at.tzinfo:
+        raise ValueError('Укажите часовой пояс, например 2026-12-14T18:00+03:00')
+    files = [str(Path(f).resolve()) for f in files]
+    if not 1 <= len(files) <= 10:
+        raise ValueError('Нужно от 1 до 10 файлов')
+    for f in files:
+        if not Path(f).is_file():
+            raise ValueError(f'Нет файла {f}')
+    if kind not in ('feed', 'story') or (kind == 'story' and len(files) != 1):
+        raise ValueError('kind: feed или story (в сторис один файл)')
+    if len(files) > 1 and any(f.lower().endswith(VIDEO) for f in files):
+        raise ValueError('Видео поддерживается только одиночным Reels')
+    if len(caption) > 2200 or caption.count('#') > 30:
+        raise ValueError('Подпись: максимум 2200 знаков и 30 хэштегов')
+    account = account.lstrip('@')
+    for p in q:
+        if (p['account'], p['at'], p['files'], p.get('kind', 'feed')) == (account, at.isoformat(), files, kind):
+            return None  # повторный импорт плана не создаёт дублей
+    q.append({'id': uuid.uuid4().hex[:8], 'account': account, 'at': at.isoformat(),
+              'caption': caption, 'files': files, 'kind': kind, 'status': 'draft'})
+    return q[-1]['id']
+
+
+def jpeg(path):
+    from PIL import Image
+    buf = io.BytesIO()
+    im = Image.open(path).convert('RGB')
+    im.thumbnail((1440, 1800))
+    im.save(buf, 'JPEG', quality=92)
+    return buf.getvalue()
+
+
+def auto_cover(video):
+    """Обложка Reels: jpg рядом с видео под тем же именем, иначе кадр на 1-й секунде через ffmpeg, иначе None."""
+    side = Path(video).with_suffix('.jpg')
+    if side.exists():
+        return str(side)
+    out = HOME / 'covers' / f'{side.stem}.jpg'
+    if out.exists():
+        return str(out)
+    ff = shutil.which('ffmpeg')
+    if ff:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([ff, '-y', '-ss', '1', '-i', video, '-frames:v', '1', '-q:v', '2', str(out)],
+                       capture_output=True, timeout=120)
+        if out.exists():
+            return str(out)
+    return None  # Instagram возьмёт кадр сам (thumb_offset)
+
+
+def cloudinary(kind, action, params, data=None):
+    """Подписанный запрос к Cloudinary: Instagram берёт файлы только по публичной ссылке."""
+    f = HOME / 'cloudinary.txt'
+    if not f.exists():
+        raise RuntimeError(f'Нет ключа Cloudinary: положите CLOUDINARY_URL в {f} (см. README.md)')
+    u = urllib.parse.urlsplit(f.read_text(encoding='utf-8-sig').strip().removeprefix('CLOUDINARY_URL='))
+    params = {**params, 'timestamp': int(time.time())}
+    sign = '&'.join(f'{k}={v}' for k, v in sorted(params.items())) + u.password
+    params |= {'api_key': u.username, 'signature': hashlib.sha1(sign.encode()).hexdigest()}
+    b = uuid.uuid4().hex
+    body = ''.join(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'
+                   for k, v in params.items()).encode()
+    if data:
+        body += (f'--{b}\r\nContent-Disposition: form-data; name="file"; filename="f"\r\n'
+                 'Content-Type: application/octet-stream\r\n\r\n').encode() + data + b'\r\n'
+    return http(f'https://api.cloudinary.com/v1_1/{u.hostname}/{kind}/{action}', body + f'--{b}--\r\n'.encode(),
+                {'Content-Type': f'multipart/form-data; boundary={b}'})
+
+
+def upload(path, uploaded):
+    if path.startswith('http'):  # из облачной очереди: файл уже в Cloudinary
+        return path
+    video = path.lower().endswith(VIDEO)
+    kind = 'video' if video else 'image'
+    r = cloudinary(kind, 'upload', {}, Path(path).read_bytes() if video else jpeg(path))
+    uploaded.append((kind, r['public_id']))
+    return r['secure_url']
+
+
+def ready(acc, container):
+    for _ in range(100):
+        s = api(container, acc['token'], base=acc['base'], fields='status_code,status')
+        if s['status_code'] == 'FINISHED':
+            return container
+        if s['status_code'] in ('ERROR', 'EXPIRED'):
+            raise RuntimeError(f"Instagram не принял файл: {s.get('status')}")
+        time.sleep(3)
+    raise RuntimeError('Instagram обрабатывает файл дольше 5 минут')
+
+
+def publish(acc, post):
+    t, media, b = acc['token'], f"{acc['ig']}/media", acc['base']
+    files, uploaded = post['files'], []
+    try:
+        if post.get('kind') == 'story':
+            key = 'video_url' if files[0].lower().endswith(VIDEO) else 'image_url'
+            c = api(media, t, True, b, media_type='STORIES', **{key: upload(files[0], uploaded)})
+        elif files[0].lower().endswith(VIDEO):
+            cover = post.get('cover') or (None if files[0].startswith('http') else auto_cover(files[0]))
+            extra = {'cover_url': upload(cover, uploaded)} if cover else {'thumb_offset': 1000}
+            c = api(media, t, True, b, media_type='REELS', video_url=upload(files[0], uploaded), caption=post['caption'], **extra)
+        elif len(files) == 1:
+            c = api(media, t, True, b, image_url=upload(files[0], uploaded), caption=post['caption'])
+        else:
+            kids = [ready(acc, api(media, t, True, b, image_url=upload(f, uploaded), is_carousel_item='true')['id'])
+                    for f in files]
+            c = api(media, t, True, b, media_type='CAROUSEL', children=','.join(kids), caption=post['caption'])
+        ready(acc, c['id'])
+        return api(f"{acc['ig']}/media_publish", t, True, b, creation_id=c['id'])['id']
+    finally:  # сбой уборки не должен превращать опубликованный пост в error
+        for kind, public_id in uploaded:
+            with contextlib.suppress(Exception):
+                cloudinary(kind, 'destroy', {'public_id': public_id})
+
+
+def publish_due(now=None):
+    now = now or datetime.now(timezone.utc)
+    done = []
+    with queue() as (q, save):
+        refresh_tokens()
+        due = sorted((p for p in q if p['status'] == 'approved' and datetime.fromisoformat(p['at']) <= now),
+                     key=lambda p: datetime.fromisoformat(p['at']))
+        accs = accounts()[0] if due else {}
+        for p in due:
+            if now - datetime.fromisoformat(p['at']) > LATE:
+                p['status'] = 'missed'
+            else:
+                p['status'] = 'publishing'  # если процесс умрёт, повторно само не выложится
+                save()
+                try:
+                    if p['account'] not in accs:
+                        raise RuntimeError(f"@{p['account']} не подключён: проверьте токен (list_accounts)")
+                    p['media_id'], p['status'] = publish(accs[p['account']], p), 'done'
+                    p.pop('error', None)
+                except Exception as e:
+                    p['status'], p['error'] = 'error', str(e)
+            done.append({k: p.get(k) for k in ('id', 'account', 'status', 'error')})
+            save()
+    return done
+
+
+# ---------- облако: очередь queue.json в приватном репозитории GitHub, публикует GitHub Actions ----------
+def gh(method='GET', data=None):
+    """github.txt: строка 1 - owner/repo с очередью, строка 2 - токен (в Actions - AUTOPOST_REPO/AUTOPOST_PAT)."""
+    repo, token = os.environ.get('AUTOPOST_REPO'), os.environ.get('AUTOPOST_PAT')
+    if not (repo and token):
+        repo, token = (HOME / 'github.txt').read_text(encoding='utf-8-sig').split()
+    return http(f'https://api.github.com/repos/{repo}/contents/queue.json', data and json.dumps(data).encode(),
+                {'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json'}, method)
+
+
+def cloud_read():
+    f = gh()
+    return f, json.loads(base64.b64decode(f['content']) or b'[]')
+
+
+def cloud_update(change):
+    """Прочитать очередь, применить change(q), записать; если за это время её изменил другой - повторить."""
+    for _ in range(5):
+        f, q = cloud_read()
+        out = change(q)
+        body = base64.b64encode(json.dumps(q, ensure_ascii=False, indent=1).encode()).decode()
+        try:
+            gh('PUT', {'message': 'queue', 'sha': f['sha'], 'content': body})
+            return out
+        except RuntimeError as e:
+            if '409' not in str(e) and '422' not in str(e):
+                raise
+    raise RuntimeError('Очередь в GitHub занята, повторите')
+
+
+def cloud(action, **data):
+    if action == 'list':
+        return {'posts': [{k: p.get(k) for k in ('id', 'status', 'error')} for p in cloud_read()[1]]}
+
+    def change(q):
+        if action == 'add':
+            for p in data['posts']:
+                if not any(x['id'] == p['id'] and x['status'] in ('done', 'publishing') for x in q):
+                    q[:] = [x for x in q if x['id'] != p['id']] + [p]
+        else:  # cancel: уже выходящий или вышедший не отменить
+            hit = [x for x in q if x['id'] in data['ids'] and x['status'] not in ('done', 'publishing')]
+            for x in hit:
+                x['status'] = 'cancelled'
+            return {'cancelled': [x['id'] for x in hit]}
+    return cloud_update(change) or {}
+
+
+def use_cloud():
+    return (HOME / 'github.txt').exists()
+
+
+def send_to_cloud(posts):
+    uploaded, out = [], []
+    try:
+        for p in posts:
+            first = len(uploaded)
+            post = {k: p[k] for k in ('id', 'account', 'at', 'caption', 'kind')}
+            post['files'] = [upload(f, uploaded) for f in p['files']]
+            if p['files'][0].lower().endswith(VIDEO) and p['kind'] != 'story':
+                cover = auto_cover(p['files'][0])
+                if cover:
+                    post['cover'] = upload(cover, uploaded)
+            out.append({**post, 'status': 'approved', 'cloud_ids': uploaded[first:]})
+        cloud('add', posts=out)
+    except Exception:
+        for kind, pid in uploaded:
+            with contextlib.suppress(Exception):
+                cloudinary(kind, 'destroy', {'public_id': pid})
+        raise
+
+
+def publish_cloud():
+    """Запуск в GitHub Actions: очередь из репозитория -> публикация -> статусы обратно, временные файлы убрать."""
+    HOME.mkdir(parents=True, exist_ok=True)
+    (HOME / 'tokens').mkdir(exist_ok=True)
+    for name, token in json.loads(os.environ['AUTOPOST_TOKENS']).items():
+        (HOME / 'tokens' / f'{name}.txt').write_text(token, encoding='utf-8')
+    (HOME / 'cloudinary.txt').write_text(os.environ['CLOUDINARY_URL'], encoding='utf-8')
+    (HOME / 'queue.json').write_text(json.dumps(cloud_read()[1], ensure_ascii=False), encoding='utf-8')
+    done = publish_due()
+    ids = {d['id'] for d in done}
+    mine = {p['id']: p for p in json.loads((HOME / 'queue.json').read_text(encoding='utf-8')) if p['id'] in ids}
+
+    def change(q):
+        for p in q:  # реальность важнее: вышедший пост отменой не стереть
+            if p['id'] in mine:
+                p.update({k: mine[p['id']].get(k) for k in ('status', 'media_id', 'error')})
+    if mine:
+        cloud_update(change)
+        for p in mine.values():
+            for kind, pid in p.get('cloud_ids', []):
+                with contextlib.suppress(Exception):
+                    cloudinary(kind, 'destroy', {'public_id': pid})
+    return done
+
+
+# ---------- инструменты MCP ----------
+def list_accounts():
+    good, bad = accounts()
+    return {'accounts': list(good), 'errors': bad}
+
+
+def context_file(account):
+    name = account.lstrip('@')
+    if not name.replace('.', '').replace('_', '').isalnum():
+        raise ValueError('Некорректное имя аккаунта')
+    return HOME / 'context' / f'{name}.md'
+
+
+def get_context(account):
+    f = context_file(account)
+    return f.read_text(encoding='utf-8') if f.exists() else 'Контекст пока не задан'
+
+
+def set_context(account, text):
+    f = context_file(account)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(text, encoding='utf-8')
+    return 'сохранено'
+
+
+def add_post(account, at, caption, files, kind='feed'):
+    with queue() as (q, _):
+        return new_post(q, account, at, caption, files, kind) or 'такой пост уже есть'
+
+
+def import_plan(account, csv_path, utc_offset):
+    base = Path(csv_path).resolve().parent
+    added, skipped = [], []
+    with open(csv_path, encoding='utf-8-sig', newline='') as f, queue() as (q, _):
+        for n, row in enumerate(csv.DictReader(f, delimiter=';'), 2):
+            col = lambda *names: next((v.strip() for k, v in row.items() for s in names if k.startswith(s) and v), '')
+            files = sorted(glob.glob(str(base / col('Файлы', 'Files')))) if col('Файлы', 'Files') else []
+            try:
+                text = '\n\n'.join(x for x in (col('Подпись', 'Caption'), col('Хэштеги', 'Hashtags')) if x)
+                pid = new_post(q, account, f"{col('Дата', 'Date')}T{col('Время', 'Time')}{utc_offset}", text, files)
+                if pid:
+                    added.append({'id': pid, 'row': n, 'check': col('Проверить', 'Check')})
+            except ValueError as e:
+                skipped.append({'row': n, 'why': str(e)})
+    return {'added': added, 'skipped': skipped}
+
+
+def list_posts(account='', status=''):
+    with queue() as (q, _):
+        if use_cloud() and any(p['status'] == 'cloud' or p.get('cloud') for p in q):
+            remote = {r['id']: r for r in cloud('list')['posts']}
+            for p in q:
+                r = remote.get(p['id'])
+                if r and (p['status'] == 'cloud' or p.get('cloud')):
+                    p['cloud'] = True
+                    p['status'] = 'cloud' if r['status'] == 'approved' else r['status']
+                    p['error'] = r['error']
+        return sorted((p for p in q if (not account or p['account'] == account.lstrip('@'))
+                       and (not status or p['status'] == status)), key=lambda p: datetime.fromisoformat(p['at']))
+
+
+def set_status(ids, status):
+    if status not in ('approved', 'draft', 'cancelled'):
+        raise ValueError('status: approved | draft | cancelled')
+    with queue() as (q, _):
+        hit = [p for p in q if p['id'] in ids and p['status'] != 'done']
+        sent = [p['id'] for p in hit if p['status'] == 'cloud']
+        if status != 'approved' and sent:
+            stopped = set(cloud('cancel', ids=sent)['cancelled'])
+            hit = [p for p in hit if p['id'] not in sent or p['id'] in stopped]  # уже выходящий не отменить
+        if status == 'approved' and use_cloud():
+            hit = [p for p in hit if p['status'] != 'cloud']
+            send_to_cloud(hit)
+            for p in hit:
+                p['cloud'] = True
+        for p in hit:
+            p['status'] = 'cloud' if status == 'approved' and use_cloud() else status
+    return {'changed': [p['id'] for p in hit]}
+
+
+# ---------- комментарии, автоответы, здоровье ----------
+def acc_of(account):
+    good, bad = accounts()
+    name = account.lstrip('@')
+    if name not in good:
+        raise ValueError(f'@{name} не подключён: {good and list(good) or bad}')
+    return good[name]
+
+
+def list_comments(account, media_id='', limit=25):
+    """Комментарии к посту (или к 5 последним постам). Без ответов на ваши же комментарии."""
+    a = acc_of(account)
+    ids = [media_id] if media_id else [m['id'] for m in api(f"{a['ig']}/media", a['token'], base=a['base'], limit=5)['data']]
+    out = []
+    for m in ids:
+        for c in api(f'{m}/comments', a['token'], base=a['base'], limit=limit,
+                     fields='id,text,username,timestamp,replies{id,username}')['data']:
+            out.append({'media': m, 'id': c['id'], 'user': c.get('username'), 'text': c.get('text', ''),
+                        'at': c.get('timestamp'), 'replied': any(r.get('username') == account.lstrip('@')
+                                                                 for r in c.get('replies', {}).get('data', []))})
+    return out
+
+
+def reply_comment(account, comment_id, text):
+    a = acc_of(account)
+    return api(f'{comment_id}/replies', a['token'], True, a['base'], message=text)
+
+
+def hide_comment(account, comment_id, hide=True):
+    a = acc_of(account)
+    return api(comment_id, a['token'], True, a['base'], hide='true' if hide else 'false')
+
+
+def delete_comment(account, comment_id):
+    a = acc_of(account)
+    return http(f"{a['base']}{comment_id}?" + urllib.parse.urlencode({'access_token': a['token']}), method='DELETE')
+
+
+def dm_comment(account, comment_id, text):
+    """Личный ответ автору комментария (Private Reply): работает в течение 7 дней после комментария, один раз."""
+    a = acc_of(account)
+    return api(f"{a['ig']}/messages", a['token'], True, a['base'],
+               recipient=json.dumps({'comment_id': comment_id}), message=json.dumps({'text': text}))
+
+
+def auto_reply(account=''):
+    """Правила в HOME/rules.json: {"enabled": true, "accounts": {"имя": [{"keywords": ["start"], "reply": "..."}]}}.
+    Пока enabled не true - только показывает, на что ответил бы (сухой прогон). Один комментарий - один ответ."""
+    f = HOME / 'rules.json'
+    rules = json.loads(f.read_text(encoding='utf-8')) if f.exists() else {}
+    live, done_f = bool(rules.get('enabled')), HOME / 'replied.json'
+    done = set(json.loads(done_f.read_text(encoding='utf-8'))) if done_f.exists() else set()
+    out = []
+    for name, rs in rules.get('accounts', {}).items():
+        if account and name != account.lstrip('@'):
+            continue
+        for c in list_comments(name):
+            hit = next((r for r in rs if any(k.lower() in c['text'].lower() for k in r['keywords'])), None)
+            if not hit or c['replied'] or c['id'] in done or c['user'] == name:
+                continue
+            if live:
+                reply_comment(name, c['id'], hit['reply'])
+                if hit.get('dm'):  # воронка «напишите START»: публичный ответ + личное сообщение
+                    with contextlib.suppress(RuntimeError):  # окно 7 дней/один раз: сбой DM не отменяет ответ
+                        dm_comment(name, c['id'], hit['dm'])
+                done.add(c['id'])
+            out.append({'account': name, 'comment': c['id'], 'user': c['user'], 'text': c['text'],
+                        'reply': hit['reply'], 'dm': hit.get('dm'), 'sent': live})
+    if live:
+        HOME.mkdir(parents=True, exist_ok=True)
+        done_f.write_text(json.dumps(sorted(done)), encoding='utf-8')
+    return out
+
+
+def health():
+    """Всё ли готово к автопубликации: токены, лимит Instagram, очередь, ffmpeg, облако."""
+    good, bad = accounts()
+    out = {'accounts': {}, 'errors': bad, 'ffmpeg': bool(shutil.which('ffmpeg')), 'cloud': use_cloud(),
+           'cloudinary': (HOME / 'cloudinary.txt').exists()}
+    for name, a in good.items():
+        used = api(f"{a['ig']}/content_publishing_limit", a['token'], base=a['base'])['data'][0]['quota_usage']
+        out['accounts'][name] = {'type': 'facebook' if a['base'] == FB else 'instagram', 'posted_24h': f'{used}/100'}
+    with queue() as (q, _):
+        out['queue'] = {st: sum(p['status'] == st for p in q) for st in sorted({p['status'] for p in q})}
+    return out
+
+
+S = {'type': 'string'}
+L = {'type': 'array', 'items': S}
+TOOLS = {f.__name__: (f, doc, props, req) for f, doc, props, req in (
+    (list_accounts, 'Подключённые Instagram-аккаунты', {}, []),
+    (get_context, 'Контекст аккаунта (тон, правила, язык). Читай перед тем, как писать подписи.', {'account': S}, ['account']),
+    (set_context, 'Записать контекст аккаунта целиком', {'account': S, 'text': S}, ['account', 'text']),
+    (add_post, 'Добавить черновик: 1 фото, карусель до 10 или 1 видео (Reels); kind=story - сторис (1 файл, без подписи). at - ISO 8601 с поясом. Обложка Reels: jpg рядом с видео, иначе кадр через ffmpeg.',
+     {'account': S, 'at': S, 'caption': S, 'files': L, 'kind': S}, ['account', 'at', 'caption', 'files']),
+    (list_comments, 'Комментарии к посту или к 5 последним', {'account': S, 'media_id': S}, ['account']),
+    (reply_comment, 'Ответить на комментарий. Только по просьбе пользователя или по его правилам.', {'account': S, 'comment_id': S, 'text': S}, ['account', 'comment_id', 'text']),
+    (hide_comment, 'Скрыть комментарий (hide=false вернуть)', {'account': S, 'comment_id': S}, ['account', 'comment_id']),
+    (delete_comment, 'Удалить комментарий (свой или под вашим постом)', {'account': S, 'comment_id': S}, ['account', 'comment_id']),
+    (dm_comment, 'Личное сообщение автору комментария (один раз, до 7 дней)', {'account': S, 'comment_id': S, 'text': S}, ['account', 'comment_id', 'text']),
+    (auto_reply, 'Автоответы по правилам rules.json (пока enabled не true - сухой прогон)', {'account': S}, []),
+    (health, 'Проверка: токены, лимит, очередь, ffmpeg, облако', {}, []),
+    (import_plan, 'Загрузить контент-план CSV (разделитель ;) в черновики. utc_offset вида +05:00.',
+     {'account': S, 'csv_path': S, 'utc_offset': S}, ['account', 'csv_path', 'utc_offset']),
+    (list_posts, 'Очередь постов и их статусы', {'account': S, 'status': S}, []),
+    (set_status, 'approved (выложится по расписанию) / draft / cancelled. approved только после явного «ок» пользователя.',
+     {'ids': L, 'status': S}, ['ids', 'status']),
+    (publish_due, 'Выложить сейчас всё одобренное, чему пришло время', {}, []),
+)}
+
+
+def handle(msg):
+    method, params = msg.get('method'), msg.get('params') or {}
+    if method == 'initialize':
+        return {'protocolVersion': params.get('protocolVersion', '2025-06-18'), 'capabilities': {'tools': {}},
+                'serverInfo': {'name': 'autopost', 'version': '1.3'}}
+    if method == 'tools/list':
+        return {'tools': [{'name': n, 'description': d, 'inputSchema': {'type': 'object', 'properties': p, 'required': r}}
+                          for n, (_, d, p, r) in TOOLS.items()]}
+    if method == 'tools/call':
+        try:
+            out, err = TOOLS[params['name']][0](**params.get('arguments') or {}), False
+        except Exception as e:
+            out, err = f'{type(e).__name__}: {e}', True
+        return {'content': [{'type': 'text', 'text': json.dumps(out, ensure_ascii=False)}], 'isError': err}
+    return {}  # ping
+
+
+if __name__ == '__main__':
+    for stream in (sys.stdin, sys.stdout):
+        if stream:  # под pythonw (Планировщик) консоли нет
+            stream.reconfigure(encoding='utf-8')
+    if sys.argv[1:] == ['publish-cloud']:
+        result = publish_cloud()
+        print(json.dumps(result, ensure_ascii=False))
+        sys.exit(any(r['status'] in ('error', 'missed') for r in result))  # красный запуск = письмо от GitHub
+    if sys.argv[1:] == ['publish']:
+        result = publish_due()
+        if (HOME / 'rules.json').exists():
+            with contextlib.suppress(Exception):  # ответы не должны ломать публикацию
+                result += [{'reply': r} for r in auto_reply() if r['sent']]
+        if result:
+            HOME.mkdir(parents=True, exist_ok=True)
+            with open(HOME / 'log.txt', 'a', encoding='utf-8') as log:
+                log.write(f'{datetime.now():%F %T} {json.dumps(result, ensure_ascii=False)}\n')
+    else:
+        for line in sys.stdin:
+            msg = json.loads(line)
+            if 'id' in msg:  # на уведомления не отвечаем
+                print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': handle(msg)}, ensure_ascii=False), flush=True)
