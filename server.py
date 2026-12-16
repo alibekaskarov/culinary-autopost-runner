@@ -11,7 +11,7 @@ from pathlib import Path
 GRAPH = 'https://graph.instagram.com/v23.0/'  # токен входа через Instagram
 FB = 'https://graph.facebook.com/v23.0/'  # токен Facebook/Единого входа/системного пользователя (начинается с EAA)
 HOME = Path(os.environ.get('AUTOPOST_HOME') or Path.home() / '.culinary-autopost')  # вне OneDrive: тут токен
-LOOKAHEAD = 12 * 3600  # ближайший пост дальше этого: не ждём, разбудит cron
+LOOKAHEAD = 3 * 86400  # ближайший пост дальше этого: не ждём, разбудит cron
 LATE = timedelta(hours=6)  # просроченное сильнее не выкладываем пачкой, а помечаем missed
 VIDEO = ('.mp4', '.mov')
 
