@@ -11,6 +11,7 @@ from pathlib import Path
 GRAPH = 'https://graph.instagram.com/v23.0/'  # токен входа через Instagram
 FB = 'https://graph.facebook.com/v23.0/'  # токен Facebook/Единого входа/системного пользователя (начинается с EAA)
 HOME = Path(os.environ.get('AUTOPOST_HOME') or Path.home() / '.culinary-autopost')  # вне OneDrive: тут токен
+LOOKAHEAD = 12 * 3600  # ближайший пост дальше этого: не ждём, разбудит cron
 LATE = timedelta(hours=6)  # просроченное сильнее не выкладываем пачкой, а помечаем missed
 VIDEO = ('.mp4', '.mov')
 
@@ -18,7 +19,7 @@ VIDEO = ('.mp4', '.mov')
 def http(url, data=None, headers=None, method=None):
     try:
         with urllib.request.urlopen(urllib.request.Request(url, data, headers or {}, method=method), timeout=300) as r:
-            return json.load(r)
+            return json.loads(r.read() or b'{}')  # GitHub dispatch отвечает пустым 204
     except urllib.error.HTTPError as e:
         raise RuntimeError(f'Meta {e.code}: {e.read().decode(errors="replace")[:500]}') from None
 
@@ -244,13 +245,20 @@ def publish_due(now=None):
 
 
 # ---------- облако: очередь queue.json в приватном репозитории GitHub, публикует GitHub Actions ----------
-def gh(method='GET', data=None):
+def gh(method='GET', data=None, path=None):
     """github.txt: строка 1 - owner/repo с очередью, строка 2 - токен (в Actions - AUTOPOST_REPO/AUTOPOST_PAT)."""
     repo, token = os.environ.get('AUTOPOST_REPO'), os.environ.get('AUTOPOST_PAT')
     if not (repo and token):
         repo, token = (HOME / 'github.txt').read_text(encoding='utf-8-sig').split()
-    return http(f'https://api.github.com/repos/{repo}/contents/queue.json', data and json.dumps(data).encode(),
+    path = path or f'{repo}/contents/queue.json'
+    return http(f'https://api.github.com/repos/{path}', data and json.dumps(data).encode(),
                 {'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json'}, method)
+
+
+def dispatch():
+    """Запустить публикатор сейчас: расписание GitHub срабатывает раз в несколько часов."""
+    repo = os.environ.get('AUTOPOST_REPO') or (HOME / 'github.txt').read_text(encoding='utf-8-sig').split()[0]
+    gh('POST', {'ref': 'main'}, f"{repo.split('/')[0]}/culinary-autopost-runner/actions/workflows/autopost.yml/dispatches")
 
 
 def cloud_read():
@@ -299,9 +307,9 @@ def send_to_cloud(posts):
     try:
         for p in posts:
             first = len(uploaded)
-            post = {k: p[k] for k in ('id', 'account', 'at', 'caption', 'kind')}
+            post = {**{k: p[k] for k in ('id', 'account', 'at', 'caption')}, 'kind': p.get('kind', 'feed')}
             post['files'] = [upload(f, uploaded) for f in p['files']]
-            if p['files'][0].lower().endswith(VIDEO) and p['kind'] != 'story':
+            if p['files'][0].lower().endswith(VIDEO) and post['kind'] != 'story':
                 cover = auto_cover(p['files'][0])
                 if cover:
                     post['cover'] = upload(cover, uploaded)
@@ -312,6 +320,8 @@ def send_to_cloud(posts):
             with contextlib.suppress(Exception):
                 cloudinary(kind, 'destroy', {'public_id': pid})
         raise
+    with contextlib.suppress(Exception):  # пост уже в очереди, cron подстрахует
+        dispatch()
 
 
 def publish_cloud():
@@ -337,6 +347,23 @@ def publish_cloud():
                 with contextlib.suppress(Exception):
                     cloudinary(kind, 'destroy', {'public_id': pid})
     return done
+
+
+def watch_cloud(seconds=5.5 * 3600):
+    """Один запуск Actions: ждать ближайший пост и публиковать вовремя; не успел - передать эстафету следующему."""
+    deadline, done = time.monotonic() + seconds, []
+    while True:
+        done += publish_cloud()
+        times = [datetime.fromisoformat(p['at']) for p in cloud_read()[1] if p['status'] == 'approved']
+        wait = (min(times) - datetime.now(timezone.utc)).total_seconds() if times else None
+        if wait is None or wait > LOOKAHEAD:
+            return done
+        pause = max(10, min(wait, 300))
+        failed = any(r['status'] in ('error', 'missed') for r in done)  # выйти сразу, чтобы письмо пришло сейчас
+        if failed or time.monotonic() + pause > deadline:
+            dispatch()
+            return done
+        time.sleep(pause)
 
 
 # ---------- инструменты MCP ----------
@@ -552,7 +579,7 @@ if __name__ == '__main__':
         if stream:  # под pythonw (Планировщик) консоли нет
             stream.reconfigure(encoding='utf-8')
     if sys.argv[1:] == ['publish-cloud']:
-        result = publish_cloud()
+        result = watch_cloud()
         print(json.dumps(result, ensure_ascii=False))
         sys.exit(any(r['status'] in ('error', 'missed') for r in result))  # красный запуск = письмо от GitHub
     if sys.argv[1:] == ['publish']:
