@@ -251,8 +251,14 @@ def gh(method='GET', data=None, path=None):
     if not (repo and token):
         repo, token = (HOME / 'github.txt').read_text(encoding='utf-8-sig').split()
     path = path or f'{repo}/contents/queue.json'
-    return http(f'https://api.github.com/repos/{path}', data and json.dumps(data).encode(),
-                {'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json'}, method)
+    for attempt in range(5):  # 5xx и обрывы у GitHub бывают раз в сутки: запрос безопасно повторить (PUT с sha даст 409, а не дубль)
+        try:
+            return http(f'https://api.github.com/repos/{path}', data and json.dumps(data).encode(),
+                        {'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json'}, method)
+        except (RuntimeError, OSError) as e:
+            if attempt == 4 or not (isinstance(e, OSError) or str(e).startswith('Meta 5')):
+                raise
+            time.sleep(2 ** attempt * 3)
 
 
 def dispatch():
