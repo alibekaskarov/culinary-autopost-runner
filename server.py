@@ -663,7 +663,7 @@ if __name__ == '__main__':
         sys.exit(any(r['status'] in ('error', 'missed') for r in result))  # красный запуск = письмо от GitHub
     if sys.argv[1:] == ['publish']:
         result = publish_due()
-        if (HOME / 'rules.json').exists():
+        if (HOME / 'rules.json').exists() and not use_cloud():  # с облаком отвечает оно, иначе будут дубли
             with contextlib.suppress(Exception):  # ответы не должны ломать публикацию
                 result += [{'reply': r} for r in auto_reply() if r['sent']]
         if result:
