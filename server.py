@@ -500,7 +500,13 @@ def dm_comment(account, comment_id, text):
 
 
 def matches(rule, text):
-    return any(re.search(r'\b' + re.escape(k), text, re.I) for k in rule['keywords'])
+    return any(re.search(r'(?<!\w)' + re.escape(k), text, re.I) for k in rule['keywords'])
+
+
+def by_language(rules, text, field):
+    """Сначала правила на языке собеседника (кириллица или нет); без букв ('+', смайлик) - порядок из rules.json."""
+    cyr = lambda t: bool(re.search('[а-яё]', t, re.I))
+    return sorted(rules, key=lambda r: cyr(r[field]) != cyr(text)) if re.search(r'[^\W\d_]', text) else rules
 
 
 def fresh(stamp, hours):
@@ -515,22 +521,25 @@ def subscribe():
 
 
 def direct_answers(account, rules):
-    """[(id собеседника, его текст, ответ)]. Правило без keywords - приветствие. Один и тот же ответ дважды не шлём;
+    """[(id собеседника, его текст, ответ)]. Правило без keywords - приветствие. Язык ответа - как у собеседника.
+    Один и тот же ответ дважды не шлём; old - прежние тексты правила, чтобы бот узнавал свои старые сообщения;
     если за последние 7 дней в переписке ответил человек (текст не из правил) - бот молчит."""
     a = acc_of(account)
-    texts, out = [r['direct'] for r in rules if r.get('direct')], []
+    norm = lambda t: ' '.join((t or '').split())  # Instagram может менять пробелы
+    texts, out = [norm(t) for r in rules if r.get('direct') for t in [r['direct'], *r.get('old', [])]], []
     if not texts:
         return out
     for conv in api(f"{a['ig']}/conversations", a['token'], base=a['base'], platform='instagram', limit=20,
                     fields='messages.limit(20){id,created_time,from,message}')['data']:
         msgs = conv.get('messages', {}).get('data', [])  # новые первыми
         ours = [m for m in msgs if m['from'].get('username') == account.lstrip('@')]
-        own = [m.get('message', '') for m in ours]
+        own = [norm(m.get('message')) for m in ours]
         if not msgs or msgs[0]['from'].get('username') == account.lstrip('@') or not fresh(msgs[0]['created_time'], 23) \
-                or any(m.get('message', '') not in texts and fresh(m['created_time'], 7 * 24) for m in ours):
+                or any(norm(m.get('message')) not in texts and fresh(m['created_time'], 7 * 24) for m in ours):
             continue
-        text = msgs[0].get('message', '')
-        left = [r for r in rules if r.get('direct') and r['direct'] not in own]
+        new = msgs[:msgs.index(ours[0])] if ours else msgs  # всё, что написали после нашего ответа
+        text = '\n'.join(m.get('message') or '' for m in reversed(new))
+        left = by_language([r for r in rules if r.get('direct') and norm(r['direct']) not in own], text, 'direct')
         hit = next((r for r in left if matches(r, text)), None) or (not own and next((r for r in left if not r['keywords']), None))
         if hit:
             out.append((msgs[0]['from']['id'], text, hit['direct']))
@@ -560,7 +569,7 @@ def auto_reply(account='', rules=None):
         if account and name != account.lstrip('@'):
             continue
         for c in list_comments(name):
-            hit = next((r for r in rs if r.get('reply') and matches(r, c['text'])), None)
+            hit = next((r for r in by_language([r for r in rs if r.get('reply')], c['text'], 'reply') if matches(r, c['text'])), None)
             if not hit or c['replied'] or c['id'] in done or c['user'] == name or not fresh(c['at'], 48):
                 continue
 
