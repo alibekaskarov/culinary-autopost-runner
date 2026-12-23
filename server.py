@@ -538,7 +538,8 @@ def direct_answers(account, rules, waiting=None):
     a = acc_of(account)
     norm = lambda t: ' '.join((t or '').split())  # Instagram может менять пробелы
     texts, out = [norm(t) for r in rules if r.get('direct') for t in [r['direct'], *r.get('old', [])]], []
-    passed = [norm(r['direct']) for r in rules if r.get('fallback')]  # «передали менеджеру»: клиент всё ещё ждёт
+    passed = [norm(r['direct']) for r in rules if r.get('fallback')]
+    promised = passed + [norm(r['direct']) for r in rules if r.get('manager')]  # обещали ответить лично: клиент всё ещё ждёт
     nudges = [norm(r['followup']) for r in rules if r.get('followup')]
     if not texts:
         return out
@@ -552,7 +553,7 @@ def direct_answers(account, rules, waiting=None):
         human = any(norm(m.get('message')) not in texts + nudges and fresh(m['created_time'], 7 * 24) for m in ours)
         if ours and msgs[0] is ours[0]:
             theirs = [m for m in msgs if m not in ours]
-            if waiting is not None and own[0] in passed and theirs and fresh(theirs[0]['created_time'], 48):
+            if waiting is not None and own[0] in promised and theirs and fresh(theirs[0]['created_time'], 48):
                 waiting.append(theirs[0]['id'])
             rule = next((r for r in rules if r.get('followup') and own[0] in [norm(t) for t in [r['direct'], *r.get('old', [])]]), None)
             if rule and theirs and not human and daytime() and fresh(theirs[0]['created_time'], 23) \
