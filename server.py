@@ -513,6 +513,14 @@ def fresh(stamp, hours):
     return datetime.now(timezone.utc) - datetime.strptime(stamp, '%Y-%m-%dT%H:%M:%S%z') < timedelta(hours=hours)
 
 
+NO = re.compile(r'(?<!\w)(не интерес|неинтерес|не нужно|не надо|не пишите|отпис|стоп|no thank|not interested|stop)', re.I)
+BYE = re.compile(r'\W*(спасибо|благодарю|ок|окей|хорошо|понял|поняла|ok|okay|thanks|thank you)?( большое)?\W*', re.I)
+
+
+def daytime():
+    return 10 <= datetime.now(timezone(timedelta(hours=3))).hour < 21  # Стамбул
+
+
 def subscribe():
     """Без подписки на messages Meta считает окно ответа закрытым (ошибка 10/2534022), даже если человек только что написал."""
     for a in accounts()[0].values():
@@ -520,13 +528,16 @@ def subscribe():
             api(f"{a['ig']}/subscribed_apps", a['token'], True, a['base'], subscribed_fields='messages')
 
 
-def direct_answers(account, rules):
+def direct_answers(account, rules, waiting=None):
     """[(id собеседника, его текст, ответ)]. Правило без keywords - приветствие. Язык ответа - как у собеседника.
     Один и тот же ответ дважды не шлём; old - прежние тексты правила, чтобы бот узнавал свои старые сообщения;
-    если за последние 7 дней в переписке ответил человек (текст не из правил) - бот молчит."""
+    если за последние 7 дней в переписке ответил человек (текст не из правил) - бот молчит.
+    followup правила: одно напоминание на переписку, если после ответа бота человек молчит 4 часа (днём, пока открыто окно Meta).
+    waiting (список) пополняется id сообщений, на которые за 2 часа никто не ответил."""
     a = acc_of(account)
     norm = lambda t: ' '.join((t or '').split())  # Instagram может менять пробелы
     texts, out = [norm(t) for r in rules if r.get('direct') for t in [r['direct'], *r.get('old', [])]], []
+    nudges = [norm(r['followup']) for r in rules if r.get('followup')]
     if not texts:
         return out
     for conv in api(f"{a['ig']}/conversations", a['token'], base=a['base'], platform='instagram', limit=20,
@@ -534,8 +545,22 @@ def direct_answers(account, rules):
         msgs = conv.get('messages', {}).get('data', [])  # новые первыми
         ours = [m for m in msgs if m['from'].get('username') == account.lstrip('@')]
         own = [norm(m.get('message')) for m in ours]
-        if not msgs or msgs[0]['from'].get('username') == account.lstrip('@') or not fresh(msgs[0]['created_time'], 23) \
-                or any(norm(m.get('message')) not in texts and fresh(m['created_time'], 7 * 24) for m in ours):
+        if not msgs:
+            continue
+        human = any(norm(m.get('message')) not in texts + nudges and fresh(m['created_time'], 7 * 24) for m in ours)
+        if ours and msgs[0] is ours[0]:
+            theirs = [m for m in msgs if m not in ours]
+            rule = next((r for r in rules if r.get('followup') and own[0] in [norm(t) for t in [r['direct'], *r.get('old', [])]]), None)
+            if rule and theirs and not human and daytime() and fresh(theirs[0]['created_time'], 23) \
+                    and not fresh(ours[0]['created_time'], 4) and not any(o in nudges for o in own) \
+                    and not any(NO.search(m.get('message') or '') for m in theirs):
+                out.append((theirs[0]['from']['id'], '', rule['followup']))
+            continue
+        last = msgs[0].get('message') or ''
+        if waiting is not None and fresh(msgs[0]['created_time'], 48) and not fresh(msgs[0]['created_time'], 2) \
+                and not (last and BYE.fullmatch(last)):
+            waiting.append(msgs[0]['id'])
+        if human or not fresh(msgs[0]['created_time'], 23):
             continue
         new = msgs[:msgs.index(ours[0])] if ours else msgs  # всё, что написали после нашего ответа
         text = '\n'.join(m.get('message') or '' for m in reversed(new))
@@ -546,7 +571,7 @@ def direct_answers(account, rules):
     return out
 
 
-def auto_reply(account='', rules=None):
+def auto_reply(account='', rules=None, waiting=None):
     """Комментарии и Direct по правилам HOME/rules.json (в облаке - rules.json в приватном репозитории), формат: examples/.
     Пока enabled не true - только показывает, на что ответил бы (сухой прогон). Комментарии старше 2 суток не трогаем."""
     f = HOME / 'rules.json'
@@ -584,7 +609,10 @@ def auto_reply(account='', rules=None):
             answer({'account': name, 'comment': c['id'], 'user': c['user'], 'text': c['text'],
                     'reply': hit['reply'], 'dm': hit.get('dm')}, send)
         try:
-            chats = direct_answers(name, rs)
+            ids = []
+            chats = direct_answers(name, rs, ids)
+            if waiting is not None:
+                waiting += [(name, i) for i in ids]
         except (RuntimeError, OSError) as e:
             out.append({'account': name, 'direct': None, 'sent': False, 'error': str(e)})
             continue
@@ -594,6 +622,27 @@ def auto_reply(account='', rules=None):
                 f"{a['ig']}/messages", a['token'], True, a['base'], recipient=json.dumps({'id': user}),
                 message=json.dumps({'text': reply})))
     return out
+
+
+def alert_owner(repo, waiting):
+    """Письмо владельцу (cloud/alert.yml в приватном репозитории), один раз на каждое сообщение. Без имён и текстов."""
+    path = f'{repo}/contents/alerts.json'
+    try:
+        f = gh(path=path)
+        seen = json.loads(base64.b64decode(f['content']))
+    except RuntimeError as e:
+        if '404' not in str(e):
+            raise
+        f, seen = {}, []
+    new = [w for w in waiting if w[1] not in seen]
+    if not new:
+        return
+    # сначала запись, потом письмо: лучше потерять одно письмо, чем слать его каждые 5 минут
+    body = base64.b64encode(json.dumps((seen + [i for _, i in new])[-500:]).encode()).decode()
+    gh('PUT', {'message': 'alerts', 'content': body, **({'sha': f['sha']} if f else {})}, path)
+    names = [n for n, _ in new]
+    text = 'Ждут ответа в Direct: ' + ', '.join(f'@{n} - {names.count(n)}' for n in dict.fromkeys(names))
+    gh('POST', {'ref': 'main', 'inputs': {'text': text}}, f'{repo}/actions/workflows/alert.yml/dispatches')
 
 
 def reply_cloud():
@@ -608,9 +657,12 @@ def reply_cloud():
             raise
         if not rules.get('enabled'):
             return False
-        res = auto_reply(rules=rules)
+        waiting = []
+        res = auto_reply(rules=rules, waiting=waiting)
         if res:
             print('ответов:', sum(r['sent'] for r in res), 'ошибок:', sum('error' in r for r in res), flush=True)
+        if waiting:
+            alert_owner(repo, waiting)
     except Exception as e:  # ответы не должны ломать публикацию
         print('автоответы не сработали:', type(e).__name__, flush=True)
     return True
