@@ -4,7 +4,7 @@ python server.py            MCP по stdio (для Claude)
 python server.py publish    выложить всё, чему пришло время (Планировщик Windows)
 python server.py publish-cloud  то же из очереди в GitHub (запускает GitHub Actions)
 """
-import base64, contextlib, csv, glob, hashlib, io, json, os, shutil, subprocess, sys, time, urllib.error, urllib.parse, urllib.request, uuid
+import base64, contextlib, csv, glob, hashlib, io, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.parse, urllib.request, uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -360,11 +360,12 @@ def watch_cloud(seconds=5.5 * 3600):
     deadline, done = time.monotonic() + seconds, []
     while True:
         done += publish_cloud()
+        replying = reply_cloud()
         times = [datetime.fromisoformat(p['at']) for p in cloud_read()[1] if p['status'] == 'approved']
         wait = (min(times) - datetime.now(timezone.utc)).total_seconds() if times else None
-        if wait is None or wait > LOOKAHEAD:
+        if (wait is None or wait > LOOKAHEAD) and not replying:
             return done
-        pause = max(10, min(wait, 300))
+        pause = max(10, min(300 if wait is None else wait, 300))  # заодно раз в 5 минут смотрим комментарии и Direct
         failed = any(r['status'] in ('error', 'missed') for r in done)  # выйти сразу, чтобы письмо пришло сейчас
         if failed or time.monotonic() + pause > deadline:
             dispatch()
@@ -464,12 +465,13 @@ def acc_of(account):
 def list_comments(account, media_id='', limit=25):
     """Комментарии к посту (или к 5 последним постам). Без ответов на ваши же комментарии."""
     a = acc_of(account)
-    ids = [media_id] if media_id else [m['id'] for m in api(f"{a['ig']}/media", a['token'], base=a['base'], limit=5)['data']]
+    f = f'id,comments.limit({limit}){{id,text,username,timestamp,replies{{id,username}}}}'  # одним запросом: бережём лимит Meta
+    posts = [api(media_id, a['token'], base=a['base'], fields=f)] if media_id else \
+        api(f"{a['ig']}/media", a['token'], base=a['base'], limit=5, fields=f)['data']
     out = []
-    for m in ids:
-        for c in api(f'{m}/comments', a['token'], base=a['base'], limit=limit,
-                     fields='id,text,username,timestamp,replies{id,username}')['data']:
-            out.append({'media': m, 'id': c['id'], 'user': c.get('username'), 'text': c.get('text', ''),
+    for m in posts:
+        for c in m.get('comments', {}).get('data', []):
+            out.append({'media': m['id'], 'id': c['id'], 'user': c.get('username'), 'text': c.get('text', ''),
                         'at': c.get('timestamp'), 'replied': any(r.get('username') == account.lstrip('@')
                                                                  for r in c.get('replies', {}).get('data', []))})
     return out
@@ -497,33 +499,104 @@ def dm_comment(account, comment_id, text):
                recipient=json.dumps({'comment_id': comment_id}), message=json.dumps({'text': text}))
 
 
-def auto_reply(account=''):
-    """Правила в HOME/rules.json: {"enabled": true, "accounts": {"имя": [{"keywords": ["start"], "reply": "..."}]}}.
-    Пока enabled не true - только показывает, на что ответил бы (сухой прогон). Один комментарий - один ответ."""
+def matches(rule, text):
+    return any(re.search(r'\b' + re.escape(k), text, re.I) for k in rule['keywords'])
+
+
+def fresh(stamp, hours):
+    return datetime.now(timezone.utc) - datetime.strptime(stamp, '%Y-%m-%dT%H:%M:%S%z') < timedelta(hours=hours)
+
+
+def direct_answers(account, rules):
+    """[(id собеседника, его текст, ответ)]. Правило без keywords - приветствие. Один и тот же ответ дважды не шлём;
+    как только в переписке ответил человек (текст не из правил) - бот замолкает."""
+    a = acc_of(account)
+    texts, out = [r['direct'] for r in rules if r.get('direct')], []
+    if not texts:
+        return out
+    for conv in api(f"{a['ig']}/conversations", a['token'], base=a['base'], platform='instagram', limit=20,
+                    fields='messages.limit(20){id,created_time,from,message}')['data']:
+        msgs = conv.get('messages', {}).get('data', [])  # новые первыми
+        own = [m.get('message', '') for m in msgs if m['from'].get('username') == account.lstrip('@')]
+        if not msgs or msgs[0]['from'].get('username') == account.lstrip('@') or not fresh(msgs[0]['created_time'], 23) \
+                or any(o not in texts for o in own):
+            continue
+        text = msgs[0].get('message', '')
+        left = [r for r in rules if r.get('direct') and r['direct'] not in own]
+        hit = next((r for r in left if matches(r, text)), None) or (not own and next((r for r in left if not r['keywords']), None))
+        if hit:
+            out.append((msgs[0]['from']['id'], text, hit['direct']))
+    return out
+
+
+def auto_reply(account='', rules=None):
+    """Комментарии и Direct по правилам HOME/rules.json (в облаке - rules.json в приватном репозитории), формат: examples/.
+    Пока enabled не true - только показывает, на что ответил бы (сухой прогон). Комментарии старше 2 суток не трогаем."""
     f = HOME / 'rules.json'
-    rules = json.loads(f.read_text(encoding='utf-8')) if f.exists() else {}
+    if rules is None:
+        rules = json.loads(f.read_text(encoding='utf-8')) if f.exists() else {}
     live, done_f = bool(rules.get('enabled')), HOME / 'replied.json'
     done = set(json.loads(done_f.read_text(encoding='utf-8'))) if done_f.exists() else set()
     out = []
+
+    def answer(row, send):
+        """Сбой одного ответа (или нет права на Direct) не останавливает остальные."""
+        try:
+            if live:
+                send()
+            out.append({**row, 'sent': live})
+        except (RuntimeError, OSError) as e:
+            out.append({**row, 'sent': False, 'error': str(e)})
+
     for name, rs in rules.get('accounts', {}).items():
         if account and name != account.lstrip('@'):
             continue
         for c in list_comments(name):
-            hit = next((r for r in rs if any(k.lower() in c['text'].lower() for k in r['keywords'])), None)
-            if not hit or c['replied'] or c['id'] in done or c['user'] == name:
+            hit = next((r for r in rs if r.get('reply') and matches(r, c['text'])), None)
+            if not hit or c['replied'] or c['id'] in done or c['user'] == name or not fresh(c['at'], 48):
                 continue
-            if live:
+
+            def send():
+                done.add(c['id'])  # до отправки: при обрыве связи лучше промолчать, чем ответить дважды
+                HOME.mkdir(parents=True, exist_ok=True)
+                done_f.write_text(json.dumps(sorted(done)), encoding='utf-8')
                 reply_comment(name, c['id'], hit['reply'])
                 if hit.get('dm'):  # воронка «напишите START»: публичный ответ + личное сообщение
                     with contextlib.suppress(RuntimeError):  # окно 7 дней/один раз: сбой DM не отменяет ответ
                         dm_comment(name, c['id'], hit['dm'])
-                done.add(c['id'])
-            out.append({'account': name, 'comment': c['id'], 'user': c['user'], 'text': c['text'],
-                        'reply': hit['reply'], 'dm': hit.get('dm'), 'sent': live})
-    if live:
-        HOME.mkdir(parents=True, exist_ok=True)
-        done_f.write_text(json.dumps(sorted(done)), encoding='utf-8')
+            answer({'account': name, 'comment': c['id'], 'user': c['user'], 'text': c['text'],
+                    'reply': hit['reply'], 'dm': hit.get('dm')}, send)
+        try:
+            chats = direct_answers(name, rs)
+        except (RuntimeError, OSError) as e:
+            out.append({'account': name, 'direct': None, 'sent': False, 'error': str(e)})
+            continue
+        a = acc_of(name) if chats else None
+        for user, text, reply in chats:
+            answer({'account': name, 'direct': user, 'text': text, 'reply': reply}, lambda: api(
+                f"{a['ig']}/messages", a['token'], True, a['base'], recipient=json.dumps({'id': user}),
+                message=json.dumps({'text': reply})))
     return out
+
+
+def reply_cloud():
+    """Ответы из облака. True - автоответы включены. Журнал Actions публичный: печатаем только счётчики, без текстов и имён."""
+    try:
+        repo = os.environ.get('AUTOPOST_REPO') or (HOME / 'github.txt').read_text(encoding='utf-8-sig').split()[0]
+        try:
+            rules = json.loads(base64.b64decode(gh(path=f'{repo}/contents/rules.json')['content']))
+        except RuntimeError as e:
+            if '404' in str(e):
+                return False  # правил нет
+            raise
+        if not rules.get('enabled'):
+            return False
+        res = auto_reply(rules=rules)
+        if res:
+            print('ответов:', sum(r['sent'] for r in res), 'ошибок:', sum('error' in r for r in res), flush=True)
+    except Exception as e:  # ответы не должны ломать публикацию
+        print('автоответы не сработали:', type(e).__name__, flush=True)
+    return True
 
 
 def health():
