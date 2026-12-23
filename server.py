@@ -507,9 +507,16 @@ def fresh(stamp, hours):
     return datetime.now(timezone.utc) - datetime.strptime(stamp, '%Y-%m-%dT%H:%M:%S%z') < timedelta(hours=hours)
 
 
+def subscribe():
+    """Без подписки на messages Meta считает окно ответа закрытым (ошибка 10/2534022), даже если человек только что написал."""
+    for a in accounts()[0].values():
+        with contextlib.suppress(RuntimeError):  # нет права на сообщения: посты и комментарии работают и так
+            api(f"{a['ig']}/subscribed_apps", a['token'], True, a['base'], subscribed_fields='messages')
+
+
 def direct_answers(account, rules):
     """[(id собеседника, его текст, ответ)]. Правило без keywords - приветствие. Один и тот же ответ дважды не шлём;
-    как только в переписке ответил человек (текст не из правил) - бот замолкает."""
+    если за последние 7 дней в переписке ответил человек (текст не из правил) - бот молчит."""
     a = acc_of(account)
     texts, out = [r['direct'] for r in rules if r.get('direct')], []
     if not texts:
@@ -517,9 +524,10 @@ def direct_answers(account, rules):
     for conv in api(f"{a['ig']}/conversations", a['token'], base=a['base'], platform='instagram', limit=20,
                     fields='messages.limit(20){id,created_time,from,message}')['data']:
         msgs = conv.get('messages', {}).get('data', [])  # новые первыми
-        own = [m.get('message', '') for m in msgs if m['from'].get('username') == account.lstrip('@')]
+        ours = [m for m in msgs if m['from'].get('username') == account.lstrip('@')]
+        own = [m.get('message', '') for m in ours]
         if not msgs or msgs[0]['from'].get('username') == account.lstrip('@') or not fresh(msgs[0]['created_time'], 23) \
-                or any(o not in texts for o in own):
+                or any(m.get('message', '') not in texts and fresh(m['created_time'], 7 * 24) for m in ours):
             continue
         text = msgs[0].get('message', '')
         left = [r for r in rules if r.get('direct') and r['direct'] not in own]
